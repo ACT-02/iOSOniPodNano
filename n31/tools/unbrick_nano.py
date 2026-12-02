@@ -22,6 +22,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -36,7 +37,14 @@ WIND3X_DIR = BUILD_DIR / "wInd3x"
 WIND3X_BIN = WIND3X_DIR / "wInd3x"
 
 sys.path.insert(0, str(TOOLS_DIR))
+import usb_host  # noqa: E402  (vendored pyusb + bundled libusb)
 import nano_dfu as dfu  # noqa: E402
+
+PREBUILT_DIR = usb_host.PREBUILT_DIR
+WTF_DECRYPTED_CACHE = PREBUILT_DIR / "n7g-wtf-decrypted-cache.bin"
+WIND3X_PIN = "3c0f2a6f36424cfa9d6ba5826e9461c45bd551f9"
+WIND3X_PATCH = PREBUILT_DIR / "src" / "wInd3x-n31.patch"
+N31R_TAB_MAGIC = struct.pack("<II", 0x5431334E, 0x53475241)  # "N31TARGS"
 
 PID_DFU = 0x1234
 PID_WTF = (0x1249, 0x124A)  # 2012 / Mid-2015 Nano 7G WTF mode
@@ -68,26 +76,32 @@ N31R_BLK_IOS_BANKS = 1 << 0
 N31R_BLK_ANY_CKPT = 1 << 1
 N31R_BLK_OVERSZ_IDX = 1 << 2
 
-MACOS_AGENTS = ["AMPDevicesAgent", "AMPDeviceDiscoveryAgent", "MobileDeviceUpdater"]
-_agents_paused = False
+MACOS_AGENTS = ["AMPDevicesAgent", "AMPDeviceDiscoveryAgent", "MobileDeviceUpdater",
+                "com.apple.amp.devicesui"]
+_paused_pids: list[int] = []
 
 
 def pause_macos_agents() -> None:
-    global _agents_paused
-    if platform.system() != "Darwin" or _agents_paused:
+    """SIGSTOP the Finder/AMP helpers that otherwise grab the iPod and send it WTF."""
+    if platform.system() != "Darwin" or _paused_pids:
         return
-    subprocess.run(["killall", "-STOP", *MACOS_AGENTS], capture_output=True)
-    _agents_paused = True
-    print("[host] Paused macOS AMP/MobileDevice agents for DFU stability.")
+    names = []
+    for name in MACOS_AGENTS:
+        out = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True).stdout
+        for tok in out.split():
+            pid = int(tok)
+            if subprocess.run(["kill", "-STOP", str(pid)], capture_output=True).returncode == 0:
+                _paused_pids.append(pid)
+                names.append(name)
+    if names:
+        print(f"[host] Paused macOS device agents for DFU stability: {', '.join(sorted(set(names)))}")
+    else:
+        print("[host] No Finder/AMP device agents running (nothing to pause).")
 
 
 def resume_macos_agents() -> None:
-    global _agents_paused
-    if not _agents_paused:
-        return
-    subprocess.run(["killall", "-CONT", *MACOS_AGENTS], capture_output=True)
-    _agents_paused = False
-    print("[host] Resumed macOS AMP/MobileDevice agents.")
+    while _paused_pids:
+        subprocess.run(["kill", "-CONT", str(_paused_pids.pop())], capture_output=True)
 
 
 def _usb_pids_ioreg() -> set[int]:
@@ -111,7 +125,8 @@ def _usb_pids() -> set[int]:
     pids: set[int] = set()
     try:
         import usb.core
-        pids.update(d.idProduct for d in usb.core.find(find_all=True, idVendor=0x05AC))
+        pids.update(d.idProduct for d in usb.core.find(find_all=True, idVendor=0x05AC,
+                                                       backend=usb_host.backend()))
     except Exception:
         pass
     if platform.system() == "Darwin":
@@ -159,7 +174,7 @@ def _send_uboot_via_wtf(uboot: Path, pid: int) -> bool:
     img = _pack_unsigned_img1_8740(uboot.read_bytes())
     print(f"[dfu] Uploading U-Boot ({len(img)} bytes) directly to WTF mode (05ac:{pid:04x})...")
     for attempt in range(1, 5):
-        dev = usb.core.find(idVendor=0x05AC, idProduct=pid)
+        dev = usb.core.find(idVendor=0x05AC, idProduct=pid, backend=usb_host.backend())
         if dev is None:
             return False
         try:
@@ -167,6 +182,7 @@ def _send_uboot_via_wtf(uboot: Path, pid: int) -> bool:
                 dev.set_configuration()
             except Exception:
                 pass
+            _wtf_to_idle(dev)
             blk = 0
             for off in range(0, len(img), 0x400):
                 chunk = img[off:off + 0x400]
@@ -194,6 +210,32 @@ def _send_uboot_via_wtf(uboot: Path, pid: int) -> bool:
     return False
 
 
+def _wtf_to_idle(dev) -> None:
+    """Bring the WTF DFU state machine to dfuIDLE without a bare CLRSTATUS.
+
+    The nano 7G WTF stalls CLRSTATUS outside dfuERROR (libusb pipe error),
+    which is what broke wInd3x when macOS agents had already poked the device.
+    """
+    for _ in range(10):
+        try:
+            _status, poll_ms, state = dfu.get_status(dev, 0)
+        except Exception:
+            time.sleep(0.1)
+            continue
+        if state == 2:  # dfuIDLE
+            return
+        try:
+            if state == 10:  # dfuERROR
+                dev.ctrl_transfer(0x21, dfu.DFU_CLRSTATUS, 0, 0, None, timeout=2000)
+            elif state in (4, 7):  # busy / manifest: let it finish
+                time.sleep(max(poll_ms, 10) / 1000.0)
+            else:
+                dev.ctrl_transfer(0x21, dfu.DFU_ABORT, 0, 0, None, timeout=2000)
+        except Exception:
+            pass
+        time.sleep(0.05)
+
+
 def _wait_for(pred, timeout: float, step: float = 0.25) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -203,41 +245,83 @@ def _wait_for(pred, timeout: float, step: float = 0.25) -> bool:
     return False
 
 
+def _make_runnable(p: Path) -> Path:
+    try:
+        p.chmod(p.stat().st_mode | 0o111)
+    except OSError:
+        pass
+    if platform.system() == "Darwin":
+        # A GitHub "Download ZIP" checkout is quarantined; Gatekeeper would
+        # then refuse the ad-hoc signed helper.
+        subprocess.run(["xattr", "-d", "com.apple.quarantine", str(p)], capture_output=True)
+    return p
+
+
+def seed_wtf_decrypted_cache() -> None:
+    """Seed wInd3x's resumable Nano 7G WTF decrypt cache from the prebuilt."""
+    if not WTF_DECRYPTED_CACHE.is_file():
+        return
+
+    data_home = os.environ.get("XDG_DATA_HOME")
+    if data_home:
+        root = Path(data_home)
+    elif platform.system() == "Darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path.home() / ".local" / "share"
+    dest = root / "wInd3x" / WTF_DECRYPTED_CACHE.name
+    bundled = WTF_DECRYPTED_CACHE.read_bytes()
+
+    if dest.is_file():
+        current = dest.read_bytes()
+        # Finish an interrupted first-run decrypt only when its saved bytes
+        # match the corresponding prefix of this exact firmware cache.
+        if current == bundled or len(current) > len(bundled) or len(current) % 0x30 or not bundled.startswith(current):
+            return
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".", dir=dest.parent)
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            tmp.write(bundled)
+        os.replace(tmp_name, dest)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    print(f"[cache] Seeded Nano 7G WTF decrypt cache ({len(bundled)} bytes).")
+
+
 def ensure_wind3x() -> Path:
+    seed_wtf_decrypted_cache()
+    pre = usb_host.prebuilt("wInd3x")
+    if pre is not None:
+        return _make_runnable(pre)
     if WIND3X_BIN.is_file():
         return WIND3X_BIN
     go_bin = shutil.which("go")
     if not go_bin:
-        raise RuntimeError("Go compiler ('go') not found. Install via: brew install go")
+        raise RuntimeError(
+            f"No prebuilt wInd3x for this host ({platform.system()} {platform.machine()}) "
+            "and no Go compiler to build one. Install Go (https://go.dev/dl/) and retry."
+        )
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     if not (WIND3X_DIR / "go.mod").is_file():
-        print(f"[build] Cloning freemyipod/wInd3x into {WIND3X_DIR}...")
-        subprocess.run(
-            ["git", "clone", "--depth", "1", "https://github.com/freemyipod/wInd3x.git", str(WIND3X_DIR)],
-            check=True,
-        )
-    # Apply 500 ms macOS USB control timeout patch if not already present
-    exp_go = WIND3X_DIR / "pkg" / "exploit" / "exploit.go"
-    if exp_go.is_file():
-        src = exp_go.read_text()
-        if "SetControlTimeout" not in src and "usb.OpenDeviceWithVIDPID" in src:
-            src = src.replace(
-                '"fmt"\n',
-                '"fmt"\n\t"time"\n',
-                1,
-            ) if '"time"' not in src else src
-            src = src.replace(
-                "return dev, nil",
-                "dev.SetControlTimeout(500 * time.Millisecond)\n\treturn dev, nil",
-                1,
-            )
-            exp_go.write_text(src)
+        print(f"[build] Fetching freemyipod/wInd3x {WIND3X_PIN[:12]} into {WIND3X_DIR}...")
+        subprocess.run(["git", "init", "-q", str(WIND3X_DIR)], check=True)
+        subprocess.run(["git", "-C", str(WIND3X_DIR), "remote", "add", "origin",
+                        "https://github.com/freemyipod/wInd3x.git"], check=True)
+        subprocess.run(["git", "-C", str(WIND3X_DIR), "fetch", "--depth", "1", "origin", WIND3X_PIN], check=True)
+        subprocess.run(["git", "-C", str(WIND3X_DIR), "checkout", "-q", "-f", WIND3X_PIN], check=True)
+        subprocess.run(["git", "-C", str(WIND3X_DIR), "apply", str(WIND3X_PATCH)], check=True)
     print(f"[build] Compiling wInd3x -> {WIND3X_BIN}...")
     subprocess.run([go_bin, "build", "-o", str(WIND3X_BIN), "./cmd/wInd3x"], cwd=str(WIND3X_DIR), check=True)
     return WIND3X_BIN
 
 
 def ensure_uboot() -> Path:
+    pre = PREBUILT_DIR / "u-boot.bin"
+    if pre.is_file():
+        return pre
     if UBOOT_BIN.is_file():
         return UBOOT_BIN
     print("[build] Building FreeMyiPod U-Boot...")
@@ -247,48 +331,52 @@ def ensure_uboot() -> Path:
     return UBOOT_BIN
 
 
-def build_payload(enable_erase: bool, targets: list[dict] | None = None) -> Path:
+def build_payload(enable_erase: bool) -> Path:
+    """Return the scan payload, or the erase template (targets patched later)."""
+    tag = "erase" if enable_erase else "scan"
+    pre = PREBUILT_DIR / f"n31_recovery_{tag}.bin"
+    if pre.is_file():
+        return pre
     gcc = shutil.which("arm-none-eabi-gcc")
     objcopy = shutil.which("arm-none-eabi-objcopy")
     if not gcc or not objcopy:
-        raise RuntimeError("arm-none-eabi-gcc not found. Install via: brew install arm-none-eabi-gcc")
+        raise RuntimeError(f"Prebuilt {pre.name} missing and arm-none-eabi-gcc not found.")
     REC_OUT_DIR.mkdir(parents=True, exist_ok=True)
-    tag = "erase" if enable_erase else "scan"
     elf = REC_OUT_DIR / f"n31_recovery_{tag}.elf"
     out_bin = REC_OUT_DIR / f"n31_recovery_{tag}.bin"
-
-    cflags = [
-        "-mcpu=cortex-a5", "-marm", "-Os", "-ffreestanding", "-nostdlib",
+    subprocess.run([
+        gcc, "-mcpu=cortex-a5", "-marm", "-Os", "-ffreestanding", "-nostdlib",
         "-fno-builtin", "-fno-stack-protector", "-Wall", "-Wextra",
         f"-DENABLE_ERASE={1 if enable_erase else 0}",
-    ]
-    if enable_erase:
-        if not targets:
-            raise ValueError("Refusing to compile erase payload with empty target list")
-        hdr_path = REC_OUT_DIR / "targets.h"
-        lines = [
-            "struct n31r_target_spec { uint32_t band; uint32_t exp_m0; uint32_t exp_m1; };",
-            f"#define N31R_TARGET_COUNT {len(targets)}u",
-            "static const struct n31r_target_spec k_n31r_targets[] = {",
-        ]
-        for t in targets:
-            lines.append(f"    {{ {t['band']}u, 0x{t['m0']:08x}u, 0x{t['m1']:08x}u }},")
-        lines.append("};")
-        hdr_path.write_text("\n".join(lines) + "\n")
-        cflags.append(f'-DN31R_TARGETS_HDR="{hdr_path}"')
-
-    cmd = [
-        gcc, *cflags,
         "-T", str(REC_SRC_DIR / "recovery.ld"),
         "-Wl,--gc-sections", "-Wl,--no-warn-rwx-segments",
-        str(REC_SRC_DIR / "start.S"),
-        str(REC_SRC_DIR / "n31_recovery.c"),
-        "-lgcc",
-        "-o", str(elf),
-    ]
-    subprocess.run(cmd, check=True)
+        str(REC_SRC_DIR / "start.S"), str(REC_SRC_DIR / "n31_recovery.c"),
+        "-lgcc", "-o", str(elf),
+    ], check=True)
     subprocess.run([objcopy, "-O", "binary", str(elf), str(out_bin)], check=True)
     return out_bin
+
+
+def patch_erase_targets(template: Path, targets: list[dict], out: Path) -> Path:
+    """Fill the erase payload's k_n31r_tab (magic, magic, count, {band,m0,m1}[32])."""
+    if not targets:
+        raise ValueError("Refusing to build erase payload with empty target list")
+    if len(targets) > N31R_MAX_TARGETS:
+        raise ValueError(f"Too many targets ({len(targets)} > {N31R_MAX_TARGETS})")
+    img = bytearray(template.read_bytes())
+    off = img.find(N31R_TAB_MAGIC)
+    if off < 0 or img.find(N31R_TAB_MAGIC, off + 1) >= 0 or off % 4:
+        raise RuntimeError(f"{template.name}: target table magic not found exactly once")
+    tab_len = 12 + 12 * N31R_MAX_TARGETS
+    cur = img[off + 8:off + tab_len]
+    if len(cur) != tab_len - 8 or any(cur):
+        raise RuntimeError(f"{template.name}: target table is not a blank template")
+    body = struct.pack("<I", len(targets))
+    for t in targets:
+        body += struct.pack("<III", t["band"], t["m0"], t["m1"])
+    img[off + 8:off + 8 + len(body)] = body
+    out.write_bytes(bytes(img))
+    return out
 
 
 def parse_n31r_report(raw: bytes) -> dict:
@@ -552,6 +640,28 @@ def print_analysis(analysis: dict) -> None:
     print("========================================================\n")
 
 
+def _give_back_to_sudo_user(run_dir: Path) -> None:
+    """After a sudo re-exec, hand the run logs back to the invoking user."""
+    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if os.name != "posix" or os.geteuid() != 0 or not uid or not gid:
+        return
+    for p in [BUILD_DIR, run_dir.parent, run_dir, *run_dir.rglob("*")]:
+        try:
+            os.chown(p, int(uid), int(gid))
+        except OSError:
+            pass
+
+
+def _linux_usb_writable() -> bool:
+    """True when a udev rule already grants this user access to Apple USB devices."""
+    rules = Path("/etc/udev/rules.d")
+    try:
+        return any("05ac" in r.read_text(errors="ignore") and "1234" in r.read_text(errors="ignore")
+                   for r in rules.glob("*.rules"))
+    except OSError:
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", "--selftest", dest="dry_run", action="store_true",
@@ -573,6 +683,15 @@ def main() -> int:
         print_analysis(analysis)
         return 0
 
+    if platform.system() == "Linux" and os.geteuid() != 0 and not _linux_usb_writable():
+        if shutil.which("sudo"):
+            print("[host] Raw USB access needs root on Linux; re-running with sudo...")
+            print("       (or install n31/prebuilt/unbrick/70-ipod-nano-dfu.rules into /etc/udev/rules.d/)",
+                  flush=True)
+            os.execvp("sudo", ["sudo", sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+        raise RuntimeError("Raw USB access needs root: re-run this command as root.")
+
+    usb_host.setup()
     atexit.register(resume_macos_agents)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda s, f: (resume_macos_agents(), sys.exit(128 + s)))
@@ -586,6 +705,7 @@ def main() -> int:
 
     run_dir = BUILD_DIR / "unbrick_runs" / datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
+    atexit.register(_give_back_to_sudo_user, run_dir)
 
     boot_uboot_dfu(wind3x, uboot, timeout=args.timeout)
     raw = uboot_exec_and_fetch(scan_bin, "read-only NAND scan")
@@ -636,7 +756,8 @@ def main() -> int:
                 uboot_reboot()
             return 0
 
-    erase_bin = build_payload(enable_erase=True, targets=erase_order)
+    erase_bin = patch_erase_targets(build_payload(enable_erase=True), erase_order,
+                                    run_dir / "n31_recovery_erase.bin")
     print(f"[build] Targeted erase payload ready: {erase_bin} ({erase_bin.stat().st_size} bytes, {len(erase_order)} target(s))")
     raw_post = uboot_exec_and_fetch(erase_bin, f"erase of {len(erase_order)} band(s)")
     (run_dir / "post_erase_report.bin").write_bytes(raw_post)

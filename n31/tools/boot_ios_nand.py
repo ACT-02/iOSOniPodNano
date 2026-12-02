@@ -15,6 +15,7 @@ Flow (100% read-only NAND access -- ZERO writes to Nano NAND flash!):
      Once launched, iOS runs directly from internal NAND -- you can unplug USB
      immediately or monitor live EP0 logs/FB.
 """
+from __future__ import annotations
 import argparse
 import fcntl
 import os

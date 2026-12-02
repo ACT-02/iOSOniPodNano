@@ -51,7 +51,7 @@ When an app or game looks clipped or needs a different fit, use Settings > Zoom 
 
 Earlier releases of iOS on iPod nano may cause a small number of iPod nano 7th generation (2012) units to get stuck on the Apple logo during boot. This issue is resolved in the current release, and affected devices can be recovered while preserving media and data.
 
-To get started, connect your iPod nano to your Mac using a [Lightning to USB-A Cable](https://www.apple.com/shop/product/muqw3am/a/lightning-to-usb-cable-1-m) (with a [USB-C to USB-A Adapter](https://www.apple.com/shop/product/mw5l3am/a/usb-c-to-usb-adapter) if your Mac only has USB-C ports). Then open Terminal, run the commands below, and follow the on-screen instructions.
+To get started, connect your iPod nano to your Mac or Linux PC using a [Lightning to USB-A Cable](https://www.apple.com/shop/product/muqw3am/a/lightning-to-usb-cable-1-m) (with a [USB-C to USB-A Adapter](https://www.apple.com/shop/product/mw5l3am/a/usb-c-to-usb-adapter) if your computer only has USB-C ports). Then open Terminal, run the commands below, and follow the on-screen instructions.
 
 ```sh
 git clone https://github.com/nfzerox/iOSOniPodNano.git

@@ -2,6 +2,7 @@
 """iOS on iPod nano (Beta) -- One-click setup, emulator, build, deploy & boot CLI.
 
 Runs on macOS from a fresh checkout with no pre-installed tools assumed.
+'./start unbrick' also runs on Linux and needs only python3 (helpers ship prebuilt).
 Automatically clones NanoApps as a dependency for building the untethered iOS.nanoapp.
 
 Commands:
@@ -19,6 +20,7 @@ Commands:
   ./start reboot              Gracefully reboot iPod from iOS back to RetailOS
   ./start status              Show built images, binaries, and connected iPod status
 """
+from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
@@ -308,10 +310,54 @@ def _env_with_brew() -> dict[str, str]:
 
 
 def ensure_unbrick_deps() -> bool:
-    """Lightweight dependency bootstrap for './start unbrick' on a fresh macOS (CLT-only)."""
-    if platform.system() != "Darwin":
-        print("ERROR: './start unbrick' currently requires macOS.")
+    """'./start unbrick' needs only python3: the USB helpers ship prebuilt.
+
+    n31/prebuilt/unbrick/ carries wInd3x (macOS universal, Linux x86_64/arm64),
+    U-Boot, the recovery payloads and libusb; pyusb is vendored. Only hosts
+    without a prebuilt fall back to building from source.
+    """
+    import usb_host
+
+    tag = usb_host.host_tag()
+    print("\n=== Checking DFU Recovery Dependencies ===")
+    print(f"  Python                 {platform.python_version()} ({sys.executable})")
+    if tag is None:
+        print(f"ERROR: './start unbrick' supports macOS and Linux (x86_64/arm64), not "
+              f"{platform.system()} {platform.machine()}.")
+        if platform.system() == "Windows":
+            print("       Use a Linux live USB, or a Mac.")
         return False
+    shared = ["u-boot.bin", "n31_recovery_scan.bin", "n31_recovery_erase.bin"]
+    have_all = usb_host.prebuilt("wInd3x") is not None and all(
+        (usb_host.PREBUILT_DIR / n).is_file() for n in shared)
+    if have_all:
+        print(f"  prebuilt helpers       ok (n31/prebuilt/unbrick, {tag})")
+    else:
+        print("  prebuilt helpers       MISSING -- building from source instead")
+        if platform.system() != "Darwin":
+            missing = [b for b in ("go", "arm-none-eabi-gcc", "make", "git") if not _have(b)]
+            if missing:
+                print(f"ERROR: install {' '.join(missing)} with your package manager, or re-clone the repo.")
+                return False
+        elif not _ensure_unbrick_source_deps():
+            return False
+    try:
+        usb_host.backend()
+        print("  libusb                 ok")
+    except RuntimeError as e:
+        print(f"  libusb                 MISSING\nERROR: {e}")
+        return False
+    return True
+
+
+def run_unbrick(extra_args: list[str] | None = None) -> int:
+    cmd = [sys.executable, str(N31 / "tools/unbrick_nano.py"), *(extra_args or [])]
+    env = _env_with_brew() if platform.system() == "Darwin" else os.environ.copy()
+    return _run(cmd, env=env, check=False).returncode
+
+
+def _ensure_unbrick_source_deps() -> bool:
+    """Homebrew toolchain for building the recovery helpers from source (macOS)."""
 
     _ensure_brew_in_path()
     print("\n=== Checking DFU Recovery Dependencies ===")
@@ -745,7 +791,7 @@ def interactive_menu():
                 cmd_reboot()
             elif choice == "u":
                 if ensure_unbrick_deps():
-                    _run([_venv_python(), str(N31 / "tools/unbrick_nano.py")], env=_env_with_brew())
+                    run_unbrick()
             elif choice == "0":
                 cmd_status()
             elif choice in ("q", "quit", "exit"):
@@ -874,15 +920,14 @@ def main():
     elif args.cmd == "unbrick":
         if not args.analyze_report and not ensure_unbrick_deps():
             sys.exit(1)
-        cmd = [_venv_python(), str(N31 / "tools/unbrick_nano.py")]
+        extra = []
         if args.dry_run:
-            cmd.append("--dry-run")
+            extra.append("--dry-run")
         if args.analyze_report:
-            cmd.extend(["--analyze-report", args.analyze_report])
+            extra.extend(["--analyze-report", args.analyze_report])
         if args.yes_erase:
-            cmd.append("--yes-erase")
-        res = _run(cmd, env=_env_with_brew(), check=False)
-        sys.exit(res.returncode)
+            extra.append("--yes-erase")
+        sys.exit(run_unbrick(extra))
 
 
 if __name__ == "__main__":

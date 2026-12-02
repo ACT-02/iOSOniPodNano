@@ -2,7 +2,11 @@
  * NAND recovery payload for iPod nano 7G (S5L8740), executed from U-Boot DFU.
  * Writes scan/erase report to 0x0b900000 (alt 1).
  *   -DENABLE_ERASE=0 : read-only scan
- *   -DENABLE_ERASE=1 : erase target bands listed in N31R_TARGETS_HDR
+ *   -DENABLE_ERASE=1 : erase target bands listed in k_n31r_tab
+ *
+ * The erase build is a position-fixed template: unbrick_nano.py locates
+ * k_n31r_tab in the flat binary by its magic and fills in count + targets
+ * before upload, so end users never need an ARM compiler.
  */
 
 #include <stdint.h>
@@ -11,9 +15,6 @@
 #define ENABLE_ERASE 0
 #endif
 
-#if ENABLE_ERASE && defined(N31R_TARGETS_HDR)
-#include N31R_TARGETS_HDR
-#endif
 
 #define N31_FMC_PHYS          0x38a00000u
 #define N31_PWR_PHYS          0x39700000u
@@ -60,6 +61,8 @@
 #define N31R_VERSION          1u
 #define N31R_MAX_BLOCKS       4096u
 #define N31R_MAX_TARGETS      32u
+#define N31R_TAB_MAGIC0       0x5431334eu /* "N31T" */
+#define N31R_TAB_MAGIC1       0x53475241u /* "ARGS" */
 
 #define N31R_STATE_OK         0x000u
 #define N31R_STATE_NO_NAND    0xe01u
@@ -67,6 +70,21 @@
 #define N31R_STATE_NO_CKPT    0xe03u
 #define N31R_STATE_MISMATCH   0xe04u
 #define N31R_STATE_ERASE_ERR  0xe05u
+
+#if ENABLE_ERASE
+struct n31r_target_spec { uint32_t band; uint32_t exp_m0; uint32_t exp_m1; };
+struct n31r_target_table {
+    uint32_t magic0;
+    uint32_t magic1;
+    uint32_t count;
+    struct n31r_target_spec t[N31R_MAX_TARGETS];
+};
+/* Patched in place by the host (unbrick_nano.py); count 0 = erase nothing. */
+__attribute__((used, aligned(4)))
+static volatile const struct n31r_target_table k_n31r_tab = {
+    N31R_TAB_MAGIC0, N31R_TAB_MAGIC1, 0u, { { 0u, 0u, 0u } },
+};
+#endif
 
 #define N31R_RC_OK            0u
 #define N31R_RC_ERASED        1u
@@ -903,12 +921,17 @@ void recovery_main(void)
             rec->flags |= N31R_BLK_IOS_BANKS;
     }
 
-#if ENABLE_ERASE && defined(N31R_TARGET_COUNT)
-    h->target_count = N31R_TARGET_COUNT;
-    for (unsigned i = 0; i < N31R_TARGET_COUNT && i < N31R_MAX_TARGETS; i++) {
-        uint32_t band   = k_n31r_targets[i].band;
-        uint32_t exp_m0 = k_n31r_targets[i].exp_m0;
-        uint32_t exp_m1 = k_n31r_targets[i].exp_m1;
+#if ENABLE_ERASE
+    uint32_t tgt_count = k_n31r_tab.count;
+    if (tgt_count > N31R_MAX_TARGETS) {
+        h->state = N31R_STATE_MISMATCH;
+        tgt_count = 0u;
+    }
+    h->target_count = tgt_count;
+    for (unsigned i = 0; i < tgt_count && h->state == N31R_STATE_OK; i++) {
+        uint32_t band   = k_n31r_tab.t[i].band;
+        uint32_t exp_m0 = k_n31r_tab.t[i].exp_m0;
+        uint32_t exp_m1 = k_n31r_tab.t[i].exp_m1;
         h->target_bands[i] = band;
 
         if (band < 1u || band >= die_blocks) {
