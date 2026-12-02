@@ -16,6 +16,7 @@ import datetime
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import struct
@@ -38,7 +39,18 @@ sys.path.insert(0, str(TOOLS_DIR))
 import nano_dfu as dfu  # noqa: E402
 
 PID_DFU = 0x1234
+PID_WTF = (0x1249, 0x124A)  # 2012 / Mid-2015 Nano 7G WTF mode
 PID_UBOOT = 0xFF00
+
+KNOWN_IPOD_PIDS = {
+    0x1234: "BootROM DFU",
+    0x1249: "WTF mode (Nano 7G 2012)",
+    0x124A: "WTF mode (Nano 7G 2015)",
+    0xFF00: "U-Boot DFU",
+    0x1267: "nanoOS / Disk Mode",
+    0x1281: "Recovery Mode",
+    0x1293: "iOS",
+}
 
 N31R_MAGIC = 0x5231334E  # "N31R"
 N31R_MAX_BLOCKS = 4096
@@ -56,7 +68,7 @@ N31R_BLK_IOS_BANKS = 1 << 0
 N31R_BLK_ANY_CKPT = 1 << 1
 N31R_BLK_OVERSZ_IDX = 1 << 2
 
-MACOS_AGENTS = ["AMPDevicesAgent", "MobileDeviceUpdater"]
+MACOS_AGENTS = ["AMPDevicesAgent", "AMPDeviceDiscoveryAgent", "MobileDeviceUpdater"]
 _agents_paused = False
 
 
@@ -66,7 +78,7 @@ def pause_macos_agents() -> None:
         return
     subprocess.run(["killall", "-STOP", *MACOS_AGENTS], capture_output=True)
     _agents_paused = True
-    print("[host] Paused macOS AMPDevicesAgent / MobileDeviceUpdater for DFU stability.")
+    print("[host] Paused macOS AMP/MobileDevice agents for DFU stability.")
 
 
 def resume_macos_agents() -> None:
@@ -75,29 +87,111 @@ def resume_macos_agents() -> None:
         return
     subprocess.run(["killall", "-CONT", *MACOS_AGENTS], capture_output=True)
     _agents_paused = False
-    print("[host] Resumed macOS AMPDevicesAgent / MobileDeviceUpdater.")
+    print("[host] Resumed macOS AMP/MobileDevice agents.")
+
+
+def _usb_pids_ioreg() -> set[int]:
+    out = subprocess.run(
+        ["ioreg", "-p", "IOUSB", "-l", "-w0"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    pids: set[int] = set()
+    for blk in out.split("+-o ")[1:]:
+        hdr = blk.splitlines()[0]
+        if "inactive" in hdr or "!registered" in hdr:
+            continue
+        mv = re.search(r'"idVendor"\s*=\s*(\d+)', blk)
+        mp = re.search(r'"idProduct"\s*=\s*(\d+)', blk)
+        if mv and mp and int(mv.group(1)) == 0x05AC:
+            pids.add(int(mp.group(1)))
+    return pids
 
 
 def _usb_pids() -> set[int]:
+    pids: set[int] = set()
+    try:
+        import usb.core
+        pids.update(d.idProduct for d in usb.core.find(find_all=True, idVendor=0x05AC))
+    except Exception:
+        pass
     if platform.system() == "Darwin":
-        out = subprocess.run(
-            ["ioreg", "-p", "IOUSB", "-l", "-w0"],
-            capture_output=True, text=True, check=False,
-        ).stdout
-        pids: set[int] = set()
-        vid = pid = None
-        for line in out.splitlines():
-            if '"idVendor" =' in line:
-                vid = int(line.split("=")[1])
-            elif '"idProduct" =' in line:
-                pid = int(line.split("=")[1])
-            if vid is not None and pid is not None:
-                if vid == 0x05AC:
-                    pids.add(pid)
-                vid = pid = None
-        return pids
+        pids.update(_usb_pids_ioreg())
+    return pids
+
+
+def _describe_ipod_pids(pids: set[int]) -> str:
+    ipod = sorted(p for p in pids if p in KNOWN_IPOD_PIDS)
+    if not ipod:
+        return "none"
+    return ", ".join(f"05ac:{p:04x} ({KNOWN_IPOD_PIDS[p]})" for p in ipod)
+
+
+def _pack_unsigned_img1_8740(body: bytes) -> bytes:
+    """Wrap raw ARM binary in an unsigned S5L8740 IMG1 container for defanged WTF."""
+    if len(body) % 16:
+        body = body + b"\x00" * (16 - (len(body) % 16))
+    sig_len = 0x80
+    cert_len = 0x300
+    hdr = struct.pack(
+        "<4s3sB5I32sHH16s4s",
+        b"8740",
+        b"2.0",
+        4,  # FormatX509Signed
+        0,  # entrypoint
+        len(body),
+        len(body) + sig_len + cert_len,
+        len(body) + sig_len,
+        cert_len,
+        b"\x00" * 32,
+        0,
+        0,
+        b"\x00" * 16,
+        b"\x00" * 4,
+    )
+    hdr = hdr.ljust(0x400, b"\x00")
+    return hdr + body + (b"S" * sig_len) + (b"C" * cert_len)
+
+
+def _send_uboot_via_wtf(uboot: Path, pid: int) -> bool:
+    """Upload IMG1-wrapped U-Boot directly to an iPod already in defanged WTF mode."""
     import usb.core
-    return {d.idProduct for d in usb.core.find(find_all=True, idVendor=0x05AC)}
+
+    img = _pack_unsigned_img1_8740(uboot.read_bytes())
+    print(f"[dfu] Uploading U-Boot ({len(img)} bytes) directly to WTF mode (05ac:{pid:04x})...")
+    for attempt in range(1, 5):
+        dev = usb.core.find(idVendor=0x05AC, idProduct=pid)
+        if dev is None:
+            return False
+        try:
+            try:
+                dev.set_configuration()
+            except Exception:
+                pass
+            blk = 0
+            for off in range(0, len(img), 0x400):
+                chunk = img[off:off + 0x400]
+                dev.ctrl_transfer(0x21, dfu.DFU_DNLOAD, blk & 0xFFFF, 0, chunk, timeout=5000)
+                while True:
+                    status, poll_ms, state = dfu.get_status(dev, 0)
+                    if status != 0:
+                        raise RuntimeError(f"WTF DFU error at blk {blk}: status={status} state={state}")
+                    if state == 5:
+                        break
+                    time.sleep(max(poll_ms, 1) / 1000.0)
+                blk += 1
+            dev.ctrl_transfer(0x21, dfu.DFU_DNLOAD, blk & 0xFFFF, 0, b"", timeout=5000)
+            for _ in range(100):
+                status, poll_ms, state = dfu.get_status(dev, 0)
+                if state in (7, 8):  # dfuMANIFEST / dfuMANIFEST_WAIT_RST
+                    print("[dfu] WTF accepted U-Boot image; waiting for U-Boot DFU...")
+                    return True
+                if state == 2:
+                    raise RuntimeError(f"WTF returned unexpected dfuIDLE (err={status})")
+                time.sleep(max(poll_ms, 5) / 1000.0)
+        except Exception as e:
+            print(f"[dfu] WTF upload attempt {attempt} failed: {e}")
+            time.sleep(1.0)
+    return False
 
 
 def _wait_for(pred, timeout: float, step: float = 0.25) -> bool:
@@ -309,51 +403,89 @@ def analyze_report(report: dict) -> dict:
 
 
 def boot_uboot_dfu(wind3x: Path, uboot: Path, timeout: float = 120.0) -> None:
-    if PID_UBOOT in _usb_pids():
+    pids = _usb_pids()
+    if PID_UBOOT in pids:
         print("[dfu] U-Boot DFU (05ac:ff00) already active.")
         return
 
-    if PID_DFU not in _usb_pids():
+    wtf_pid = next((p for p in PID_WTF if p in pids), None)
+    if wtf_pid is not None:
+        if _send_uboot_via_wtf(uboot, wtf_pid) and _wait_for(lambda: PID_UBOOT in _usb_pids(), 25.0):
+            print("[dfu] U-Boot DFU active (05ac:ff00).")
+            return
+        pids = _usb_pids()
+
+    if PID_DFU not in pids:
         print("\n=== iPod nano 7G DFU Recovery ===")
         print("Connect your iPod nano with a Lightning to USB-A cable (use a USB-C to USB-A")
         print("adapter if your Mac only has USB-C ports; USB-C to Lightning cables do not")
         print("support DFU mode).")
         print("\nPut your iPod nano into DFU Mode:")
         print("  1. Press and hold both Home + Power together (~8 seconds).")
-        print("  2. When the screen goes black, keep holding both buttons for 3-5 more seconds.")
-        print("  3. When the Apple logo appears, keep holding both until the screen goes black again.")
+        print("  2. Wait for the Apple logo to appear, then keep holding BOTH buttons.")
+        print("  3. Keep holding until the screen goes black again (3-5 more seconds).")
         print("  4. Once this tool detects DFU mode (screen stays black), release both buttons.")
+        print("  (If the screen was already black, hold Home + Power until the Apple logo")
+        print("   appears and then goes black again.)")
         print("\nTip: pass --dry-run for a strictly read-only scan that never erases anything.")
         print(f"\nWaiting up to {int(timeout)}s for BootROM DFU (05ac:1234)...")
-        if not _wait_for(lambda: PID_DFU in _usb_pids() or PID_UBOOT in _usb_pids(), timeout):
-            raise RuntimeError("Timed out waiting for iPod nano in DFU mode (05ac:1234).")
-        if PID_UBOOT in _usb_pids():
-            return
+        last_seen: tuple[int, ...] = ()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            pids = _usb_pids()
+            if PID_UBOOT in pids:
+                print("[dfu] U-Boot DFU active (05ac:ff00).")
+                return
+            if PID_DFU in pids:
+                break
+            wtf_pid = next((p for p in PID_WTF if p in pids), None)
+            if wtf_pid is not None:
+                if _send_uboot_via_wtf(uboot, wtf_pid) and _wait_for(lambda: PID_UBOOT in _usb_pids(), 25.0):
+                    print("[dfu] U-Boot DFU active (05ac:ff00).")
+                    return
+            seen = tuple(sorted(p for p in pids if p in KNOWN_IPOD_PIDS))
+            if seen != last_seen:
+                print(f"[usb] Detected Apple device(s): {_describe_ipod_pids(pids)}")
+                last_seen = seen
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(
+                f"Timed out waiting for iPod nano in DFU mode (05ac:1234). "
+                f"Currently visible Apple devices: {_describe_ipod_pids(_usb_pids())}. "
+                "Verify you are using a Lightning to USB-A cable (not USB-C to Lightning), "
+                "replug the cable, and hold Home + Power past the Apple logo until the screen goes black."
+            )
 
     print("[dfu] BootROM DFU detected (05ac:1234). Launching wInd3x + U-Boot...")
     time.sleep(0.8)
     for attempt in range(1, 3):
-        r = subprocess.run(
+        subprocess.run(
             [str(wind3x), "cfw", "run", str(uboot)],
             cwd=str(BUILD_DIR),
-            capture_output=True, text=True,
+            check=False,
         )
-        if r.stdout.strip():
-            print(r.stdout.strip())
-        if r.stderr.strip():
-            print(r.stderr.strip())
-        if _wait_for(lambda: PID_UBOOT in _usb_pids(), 15.0):
+        if _wait_for(lambda: PID_UBOOT in _usb_pids(), 25.0):
             print("[dfu] U-Boot DFU active (05ac:ff00).")
             return
-        if attempt == 1 and PID_DFU in _usb_pids():
+        cur = _usb_pids()
+        wtf_pid = next((p for p in PID_WTF if p in cur), None)
+        if wtf_pid is not None:
+            print(f"[dfu] Device is still in WTF mode (05ac:{wtf_pid:04x}); retrying direct U-Boot upload...")
+            if _send_uboot_via_wtf(uboot, wtf_pid) and _wait_for(lambda: PID_UBOOT in _usb_pids(), 25.0):
+                print("[dfu] U-Boot DFU active (05ac:ff00).")
+                return
+            cur = _usb_pids()
+        if attempt == 1 and PID_DFU in cur:
             # First run caches the decrypted WTF image and may time out; retry once.
             print("[dfu] First-run WTF cache created; retrying wInd3x automatically...")
             time.sleep(1.5)
             continue
         break
     raise RuntimeError(
-        "U-Boot DFU (05ac:ff00) did not appear after wInd3x. "
-        "Re-enter DFU mode (Home + Power) and run './start unbrick' again."
+        "U-Boot DFU (05ac:ff00) did not appear after wInd3x "
+        f"(visible Apple devices: {_describe_ipod_pids(_usb_pids())}). "
+        "Try unplugging/replugging the USB cable, re-entering DFU mode (hold Home + Power "
+        "past the Apple logo until the screen goes black), and running './start unbrick' again."
     )
 
 
@@ -530,4 +662,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except RuntimeError as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)

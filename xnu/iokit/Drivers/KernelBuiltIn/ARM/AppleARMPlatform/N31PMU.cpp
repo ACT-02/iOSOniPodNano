@@ -947,7 +947,10 @@ IOReturn AppleARMBacklight::setProperties(OSObject *properties)
         if (lvl > 0x7ffu) lvl = 0x7ffu;
         fLevel = lvl;
         n31_pmu_set_brightness(lvl);
-        n31_pmu_set_backlight(lvl > 0 ? 1 : 0);
+        /* Do not re-enable LCD backlight boost while display_power is OFF (e.g. iOS 4.3.5
+         * pre-staging wake brightness right after blanking the framebuffer). */
+        if (lvl == 0u || n31_display_is_on())
+            n31_pmu_set_backlight(lvl > 0 ? 1 : 0);
         publishParams();
         IOLog("AppleARMBacklight: set brightness raw=0x%x -> bl=0x%x\n", v, (unsigned)lvl);
         return kIOReturnSuccess;

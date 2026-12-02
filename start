@@ -881,7 +881,8 @@ def main():
             cmd.extend(["--analyze-report", args.analyze_report])
         if args.yes_erase:
             cmd.append("--yes-erase")
-        _run(cmd, env=_env_with_brew())
+        res = _run(cmd, env=_env_with_brew(), check=False)
+        sys.exit(res.returncode)
 
 
 if __name__ == "__main__":
