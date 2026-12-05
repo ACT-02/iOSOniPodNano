@@ -1,0 +1,125 @@
+name: Publish iOS packages to Releases
+on:
+  workflow_run:
+    workflows: ["Build experimental iOS for nano 7G"]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Completed build run ID to publish
+        required: true
+        default: '47480515282'
+permissions: {}
+concurrency:
+  group: publish-ios-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+    steps:
+      - name: Validate source build and find successful packages
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID" > source-run.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          r = json.loads(Path('source-run.json').read_text())
+          assert r['status'] == 'completed', 'Source build is still running'
+          assert r['head_repository']['full_name'] == os.environ['GH_REPO'], 'Unexpected source repository'
+          assert r['head_branch'] == 'main', 'Expected main branch'
+          assert r['path'] == '.github/workflows/build-experimental-ios.yml', 'Unexpected workflow'
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"sha={r['head_sha']}\n")
+          PY
+          gh api --paginate "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | [.id, .name] | @tsv' > artifacts.tsv
+          python3 - <<'PY'
+          from pathlib import Path
+          allowed = {f'iOS{v}-Nano7G' for v in (1, 7, 8, 9, 10)}
+          lines = []
+          for line in Path('artifacts.tsv').read_text().splitlines():
+              ident, name = line.split('\t')
+              if ident.isdigit() and name in allowed:
+                  lines.append(f'{ident}\t{name}')
+          Path('packages.tsv').write_text('\n'.join(lines) + ('\n' if lines else ''))
+          PY
+          if [ -s packages.tsv ]; then
+            echo "has_packages=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_packages=false" >> "$GITHUB_OUTPUT"
+            echo "No successful installation packages were produced; no Release created." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Download and verify installation packages
+        if: steps.source.outputs.has_packages == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          while IFS=$'\t' read -r artifact_id name; do
+            gh api "repos/$GH_REPO/actions/artifacts/$artifact_id/zip" > "release-assets/$name.zip"
+          done < packages.tsv
+          python3 - <<'PY'
+          import hashlib, zipfile
+          from pathlib import Path
+          for archive in sorted(Path('release-assets').glob('*.zip')):
+              version = archive.stem.removeprefix('iOS').removesuffix('-Nano7G')
+              with zipfile.ZipFile(archive) as z:
+                  required = {f'iOS/iOS {version}.img', 'iOS/xnu_ios.bin'}
+                  checks = {}
+                  for line in z.read('SHA256SUMS.txt').decode().splitlines():
+                      digest, name = line.split('  ', 1)
+                      checks[name] = digest
+                  assert required <= checks.keys(), f'Missing files in {archive}'
+                  for name in sorted(required):
+                      assert z.getinfo(name).file_size > 0
+                      h = hashlib.sha256()
+                      with z.open(name) as stream:
+                          for chunk in iter(lambda: stream.read(4194304), b''):
+                              h.update(chunk)
+                      assert h.hexdigest() == checks[name], f'Checksum mismatch: {archive}: {name}'
+              print(f'Verified {archive.name}')
+          PY
+          (cd release-assets && sha256sum *.zip > SHA256SUMS.txt)
+      - name: Publish experimental Release
+        if: steps.source.outputs.has_packages == 'true'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tag="nano-experimental-$SOURCE_RUN_ID"
+          {
+            echo "Experimental iOS images for iPod nano 7th generation."
+            echo
+            echo "Build: https://github.com/$GH_REPO/actions/runs/$SOURCE_RUN_ID"
+            echo "Source commit: $SOURCE_SHA"
+            echo
+            echo "Included packages:"
+            cut -f2 packages.tsv | sed 's/^/- /'
+            echo
+            echo "Only successful packages are included; missing versions did not produce an artifact."
+            echo "Each ZIP contains an iOS image, matching xnu_ios.bin, and checksums."
+            echo "Install current NanoApps separately, copy the iOS folder to the iPod disk root, and safely eject."
+            echo "iOS 1 has known graphical issues; iOS 7-10 are very slow on 64 MB RAM."
+            echo "No physical-device boot test was performed. Bluetooth PatchRAM is not extracted in cloud builds."
+          } > release-notes.txt
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$SOURCE_SHA" --title "iOS nano experimental build $SOURCE_RUN_ID" \
+              --notes-file release-notes.txt --draft --prerelease --latest=false
+          fi
+          gh release upload "$tag" release-assets/* --clobber
+          gh release edit "$tag" --notes-file release-notes.txt --draft=false --prerelease --latest=false
+          echo "Release: https://github.com/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
