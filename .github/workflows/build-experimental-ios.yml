@@ -1,9 +1,13 @@
 name: Build experimental iOS for nano 7G
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - .github/workflows/build-experimental-ios.yml
+    inputs:
+      ios:
+        description: iOS version to build
+        required: true
+        default: all
+        type: choice
+        options: [all, '1', '7', '8', '9', '10']
 permissions:
   contents: read
 jobs:
@@ -15,7 +19,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        ios: ['1', '7', '8', '9', '10']
+        ios: ${{ fromJSON(inputs.ios == 'all' && '["1","7","8","9","10"]' || format('["{0}"]', inputs.ios)) }}
     env:
       IOS_VERSION: ${{ matrix.ios }}
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -24,6 +28,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Select OpenSSL 3 and verify legacy RSA key generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl_bin="$(brew --prefix openssl@3)/bin"
+          if [ ! -x "$openssl_bin/openssl" ]; then
+            brew install openssl@3
+          fi
+          export PATH="$openssl_bin:$PATH"
+          echo "$openssl_bin" >> "$GITHUB_PATH"
+          command -v openssl
+          openssl version
+          test_dir="$(mktemp -d)"
+          openssl genrsa -traditional -out "$test_dir/key.pem" 2048
+          head -n 1 "$test_dir/key.pem" | grep -Fx -- '-----BEGIN RSA PRIVATE KEY-----'
+          openssl rsa -in "$test_dir/key.pem" -check -noout
+          openssl rsa -in "$test_dir/key.pem" -pubout -out "$test_dir/public.pem"
       - name: Build kernel and root filesystem
         shell: bash
         run: python3 start rootfs "$IOS_VERSION"
