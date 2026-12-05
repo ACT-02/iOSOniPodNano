@@ -5,9 +5,9 @@ on:
       ios:
         description: iOS version to build
         required: true
-        default: all
+        default: '8-10'
         type: choice
-        options: [all, '1', '7', '8', '9', '10']
+        options: ['8-10', all, '1', '7', '8', '9', '10']
 permissions:
   contents: read
 jobs:
@@ -19,13 +19,13 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        ios: ${{ fromJSON(inputs.ios == 'all' && '["1","7","8","9","10"]' || format('["{0}"]', inputs.ios)) }}
+        ios: ${{ fromJSON(inputs.ios == 'all' && '["1","7","8","9","10"]' || inputs.ios == '8-10' && '["8","9","10"]' || format('["{0}"]', inputs.ios)) }}
     env:
       IOS_VERSION: ${{ matrix.ios }}
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Select OpenSSL 3 and verify legacy RSA key generation
@@ -80,7 +80,7 @@ jobs:
               'No physical-device boot test was performed.\n')
           PY
       - name: Upload installation package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: iOS${{ matrix.ios }}-Nano7G
           path: package/
