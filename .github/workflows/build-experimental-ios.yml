@@ -1,0 +1,68 @@
+name: Build experimental iOS for nano 7G
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-experimental-ios.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    name: iOS ${{ matrix.ios }}
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        ios: ['1', '7', '8', '9', '10']
+    env:
+      IOS_VERSION: ${{ matrix.ios }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build kernel and root filesystem
+        shell: bash
+        run: python3 start rootfs "$IOS_VERSION"
+      - name: Prepare iPod files and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, hashlib, shutil, subprocess
+          from pathlib import Path
+          v = os.environ['IOS_VERSION']
+          dest = Path('package/iOS')
+          dest.mkdir(parents=True, exist_ok=True)
+          for src, name in [(f'build/ios{v}.img', f'iOS {v}.img'), ('build/xnu_ios.bin', 'xnu_ios.bin')]:
+              source = Path(src)
+              if not source.is_file() or source.stat().st_size == 0:
+                  raise SystemExit(f'Missing or empty build output: {src}')
+              shutil.move(str(source), str(dest / name))
+          lines = []
+          for p in sorted(dest.iterdir()):
+              h = hashlib.sha256()
+              with p.open('rb') as stream:
+                  for chunk in iter(lambda: stream.read(4194304), b''):
+                      h.update(chunk)
+              lines.append(f'{h.hexdigest()}  iOS/{p.name}')
+          Path('package/SHA256SUMS.txt').write_text('\n'.join(lines) + '\n')
+          commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          Path('package/BUILD.txt').write_text(
+              f'Source: nfzerox/iOSOniPodNano fork ACT-02/iOSOniPodNano\nCommit: {commit}\niOS major version: {v}\n'
+              'Experimental build for iPod nano 7G. Install current NanoApps separately.\n'
+              'Copy the iOS folder to the root of the iPod disk and safely eject.\n'
+              'Cloud builds do not extract Bluetooth PatchRAM from a physical iPod.\n'
+              'No physical-device boot test was performed.\n')
+          PY
+      - name: Upload installation package
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOS${{ matrix.ios }}-Nano7G
+          path: package/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
