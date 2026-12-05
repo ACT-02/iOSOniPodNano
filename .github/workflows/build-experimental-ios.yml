@@ -1,13 +1,14 @@
 name: Build experimental iOS for nano 7G
+run-name: iOS nano - ${{ inputs.ios }}
 on:
   workflow_dispatch:
     inputs:
       ios:
         description: iOS version to build
         required: true
-        default: '8-10'
+        default: all
         type: choice
-        options: ['8-10', all, '1', '7', '8', '9', '10']
+        options: [all, 'iOS 1', 'iOS 7', 'iOS 8', 'iOS 9', 'iOS 10']
 permissions:
   contents: read
 jobs:
@@ -19,7 +20,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        ios: ${{ fromJSON(inputs.ios == 'all' && '["1","7","8","9","10"]' || inputs.ios == '8-10' && '["8","9","10"]' || format('["{0}"]', inputs.ios)) }}
+        ios: ${{ fromJSON(inputs.ios == 'all' && '["1","7","8","9","10"]' || inputs.ios == 'iOS 1' && '["1"]' || inputs.ios == 'iOS 7' && '["7"]' || inputs.ios == 'iOS 8' && '["8"]' || inputs.ios == 'iOS 9' && '["9"]' || '["10"]') }}
     env:
       IOS_VERSION: ${{ matrix.ios }}
       HOMEBREW_NO_AUTO_UPDATE: '1'
