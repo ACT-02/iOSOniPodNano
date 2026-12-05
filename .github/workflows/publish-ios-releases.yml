@@ -16,6 +16,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -26,7 +27,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
     steps:
-      - name: Validate source build and find successful packages
+      - name: Validate successful all build and require all five packages
         id: source
         shell: bash
         run: |
@@ -41,9 +42,19 @@ jobs:
           assert r['head_repository']['full_name'] == os.environ['GH_REPO'], 'Unexpected source repository'
           assert r['head_branch'] == 'main', 'Expected main branch'
           assert r['path'] == '.github/workflows/build-experimental-ios.yml', 'Unexpected workflow'
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write(f"sha={r['head_sha']}\n")
+          eligible = (r['event'] == 'workflow_dispatch'
+                      and r['display_title'] == 'iOS nano - all'
+                      and r['conclusion'] == 'success')
+          if eligible:
+              Path('eligible-source-sha.txt').write_text(r['head_sha'])
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write(f"sha={r['head_sha']}\n")
           PY
+          if [ ! -f eligible-source-sha.txt ]; then
+            echo "has_packages=false" >> "$GITHUB_OUTPUT"
+            echo "Skipped: only a successful build with selection all may publish a Release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           gh api --paginate "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID/artifacts?per_page=100" \
             --jq '.artifacts[] | select(.expired == false) | [.id, .name] | @tsv' > artifacts.tsv
           python3 - <<'PY'
@@ -54,6 +65,8 @@ jobs:
               ident, name = line.split('\t')
               if ident.isdigit() and name in allowed:
                   lines.append(f'{ident}\t{name}')
+          names = [line.split('\t')[1] for line in lines]
+          assert len(names) == len(allowed) and set(names) == allowed, 'All five installation packages are required'
           Path('packages.tsv').write_text('\n'.join(lines) + ('\n' if lines else ''))
           PY
           if [ -s packages.tsv ]; then
@@ -110,7 +123,7 @@ jobs:
             echo "Included packages:"
             cut -f2 packages.tsv | sed 's/^/- /'
             echo
-            echo "Only successful packages are included; missing versions did not produce an artifact."
+            echo "Selection all completed successfully: iOS 1, iOS 7, iOS 8, iOS 9, and iOS 10."
             echo "Each ZIP contains an iOS image, matching xnu_ios.bin, and checksums."
             echo "Install current NanoApps separately, copy the iOS folder to the iPod disk root, and safely eject."
             echo "iOS 1 has known graphical issues; iOS 7-10 are very slow on 64 MB RAM."
