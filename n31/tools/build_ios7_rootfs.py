@@ -379,6 +379,11 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path,
                     pass
     print(f"  [assets] generated {gen_icons} 1x app icon PNGs from @2x assets")
 
+    # Generate missing @1x Settings icons across Preferences.app, PreferenceBundles, and Preferences.framework
+    settings_icons_script = N31 / "tools/gen_settings_1x_icons.py"
+    if settings_icons_script.exists():
+        run([sys.executable, settings_icons_script, root])
+
     # Generate 1x default wallpaper (240x432) and register iPhone3,1 in DefaultWallpapers.plist
     wp_dir = root / "Library/Wallpaper/iPhone"
     wp_src = wp_dir / "101@2x~iphone.png"
