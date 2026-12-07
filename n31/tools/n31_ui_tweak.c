@@ -3471,10 +3471,11 @@ static CGRect hook_screen_appframe(id self, SEL _cmd) {
         r.origin.y = 22.0f;
         r.size.h = 458.0f;
     } else if (gScaleWindowMode == N31_SCALE_320X576) {
-        /* 20px physical status bar / 0.75 scale = 26.67 virtual px -> 27px clears status bar cleanly */
+        /* On iOS 7.1.2+, UIStatusBarWindow is scaled 0.75x as well (20pt -> 15px) */
+        int ios7_plus = objc_getClass("_UIBackdropView") != NULL;
         r.size.w = 320.0f;
-        r.origin.y = 27.0f;
-        r.size.h = 549.0f;
+        r.origin.y = ios7_plus ? 20.0f : 27.0f;
+        r.size.h = ios7_plus ? 556.0f : 549.0f;
     } else {
         r.size.w = 320.0f;
         r.origin.y = 20.0f;
@@ -3504,7 +3505,7 @@ static CGRect hook_screen_bounds_orient(id self, SEL _cmd, int orient) {
 static void apply_window_gpu_scale(id win) {
     static int in_apply = 0;
     if (gScaleWindowMode == N31_SCALE_NATIVE || !win || in_apply) return;
-    if (is_kind_of(win, "UIStatusBarWindow")) return;
+    if (is_kind_of(win, "UIStatusBarWindow") && !objc_getClass("_UIBackdropView")) return;
     in_apply = 1;
     float vw = (gScaleWindowMode == N31_SCALE_COMPAT) ? gRealW : 320.0f;
     float vh = (gScaleWindowMode == N31_SCALE_320X576) ? 576.0f : 480.0f;
@@ -3527,8 +3528,11 @@ static void apply_window_gpu_scale(id win) {
         /* 320x576 @ 0.75x -> exact 240x432 with 1:1 aspect ratio */
         sx = sy = gRealW / vw;
     }
+    /* Center UIWindow and UIStatusBarWindow on CAContext (vw/2, vh/2) on iOS 7.1.2+ */
     CGRect b = { { 0.0f, 0.0f }, { vw, vh } };
-    CGPoint ctr = { gRealW * 0.5f, gRealH * 0.5f };
+    CGPoint ctr = objc_getClass("_UIBackdropView")
+        ? (CGPoint){ vw * 0.5f, vh * 0.5f }
+        : (CGPoint){ gRealW * 0.5f, gRealH * 0.5f };
     MSG_SET_RECT(win, sSetBounds, b);
     MSG_SET_PT(win, sSetCenter, ctr);
     MSG_SET_XFORM(win, sSetTransform, make_scale(sx, sy));
@@ -3606,18 +3610,25 @@ static int default_mode_for_bundle_id(const char *bid) {
     /* Fixed-bitmap iOS 1-6 system apps with edge buttons/displays/VU meters:
      * Stretch to Fill keeps all 4 columns, digits, VU meter & toolbars 100% visible.
      * iOS 7-10 (SBLockScreenManager present) use Auto Layout and render natively at 240x432! */
+    /* On iOS 7.1.2+ (_UIBackdropView is present in every UIKit process), built-in Apple
+     * apps (Calculator, Music, Nike, Clock, Photos, Videos, Notes) target 320pt width.
+     * Use 320x576 @ 0.75x (exact 1:1 aspect ratio -> 240x432, no crop or stretch).
+     * SpringBoard and Preferences short-circuit to N31_SCALE_NATIVE in classify_bundle_id(). */
+    if (objc_getClass("_UIBackdropView")) {
+        if (strncmp(bid, "com.n31.", 8) == 0) return N31_SCALE_NATIVE;
+        if (strncmp(bid, "com.apple.", 10) == 0) return N31_SCALE_320X576;
+        return N31_SCALE_FILL;
+    }
+
     if (!objc_getClass("SBLockScreenManager")) {
         if (strcmp(bid, "com.apple.calculator") == 0) return N31_SCALE_STRETCH;
         if (strcmp(bid, "com.apple.weather") == 0) return N31_SCALE_STRETCH;
         if (strcmp(bid, "com.apple.VoiceMemos") == 0) return N31_SCALE_STRETCH;
     }
     if (strcmp(bid, "com.apple.reminders") == 0 && !objc_getClass("SBWorkspace")) {
-        /* iOS 5 Reminders uses a fixed-320px paged paper card + top segmented header */
         return N31_SCALE_STRETCH;
     }
 
-    /* All other built-in Apple apps (including hidden SpringBoard apps!) and N31 apps
-     * default to Native 240x432 (Adaptive: Sharper Text). */
     if (strncmp(bid, "com.apple.", 10) == 0 || strncmp(bid, "com.n31.", 8) == 0)
         return N31_SCALE_NATIVE;
 
@@ -3695,7 +3706,7 @@ static const char *n31_zoom_title_for_mode(int m) {
         case N31_SCALE_FILL:    return "Scale to Fill";
         case N31_SCALE_FIT:     return "Scale to Fit";
         case N31_SCALE_STRETCH: return "Stretch to Fill";
-        case N31_SCALE_320X576: return "More Compatible";
+        case N31_SCALE_320X576: return "1:1 Scaled (320x576)";
         default:                return "Automatic";
     }
 }
@@ -4252,7 +4263,7 @@ static void n31_picker_apply_check(id self, id cell, id indexPath) {
         id parentSp = MSG_ID(self, sel_registerName("specifier"));
         id bidObj = parentSp ? MSG_ID1(parentSp, sel_registerName("propertyForKey:"), nsstr("id")) : NULL;
         int curMode = n31_saved_mode_for_bid(bidObj);
-        if (curMode == N31_SCALE_320X576) curMode = N31_SCALE_COMPAT;
+        /* Keep N31_SCALE_320X576 distinct from N31_SCALE_COMPAT in Zoom picker */
         int rowMode = MSG_INT(mObj, sel_registerName("intValue"));
         int isSel = (rowMode == curMode) ? 1 : 0;
         SEL sSetChecked = sel_registerName("setChecked:");
@@ -6932,7 +6943,7 @@ static void n31_install_global_system_hooks(const char *bid) {
             }
         }
     }
-    if (bid && strcmp(bid, "com.apple.VoiceMemos") == 0 && !objc_getClass("SBLockScreenManager")) {
+    if (bid && strcmp(bid, "com.apple.VoiceMemos") == 0 && !objc_getClass("_UIBackdropView") && !objc_getClass("SBLockScreenManager")) {
         /* Voice Memos runs in N31_SCALE_STRETCH mode, so install CALayer.setMask: no-op globally
          * BEFORE n31_ui_setup_once() returns early for scaled-window apps! */
         n31_orig_layer_set_mask = swizzle_inst("CALayer", "setMask:", (IMP)n31_hook_vm_layer_set_mask);
